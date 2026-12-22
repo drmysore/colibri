@@ -367,6 +367,69 @@ static void test_load_fail_kinds_and_line(void)
     fclose(output);
 }
 
+/* Over-cap or invalid-grid IMAGE frames must still drain their payload so
+ * pixel bytes are never parsed as commands; malformed or truncated IMAGE
+ * frames return BAD_FRAME because the stream boundary cannot be trusted. */
+static void test_image_framing_and_overcap_drain(void)
+{
+    static const char ok[] = "IMAGE img-1 4 1 1\nABCD\nSTOP img-1\n";
+    FILE *input = bytes_input(ok, sizeof(ok) - 1);
+    ColiServeCommand command;
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_IMAGE);
+    assert(strcmp(command.id, "img-1") == 0);
+    assert(command.payload_bytes == 4 && command.grid_h == 1 && command.grid_w == 1);
+    assert(memcmp(command.payload, "ABCD", 4) == 0 && command.payload[4] == 0);
+    coli_serve_command_dispose(&command);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_STOP && strcmp(command.id, "img-1") == 0);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+
+    /* Payload exceeds profile.max_payload_bytes (5) and contains a decoy command:
+     * must be drained in full so STOP img-2 is the next frame read. */
+    static const char overcap[] =
+        "IMAGE img-2 19 2 2\nCANCEL decoy\n123456\nSTOP img-2\n";
+    input = bytes_input(overcap, sizeof(overcap) - 1);
+    assert(coli_serve_read_command(input, &profile, &command) ==
+           COLI_SERVE_READ_BAD_REQUEST);
+    assert(command.kind == COLI_SERVE_COMMAND_IMAGE);
+    assert(strcmp(command.id, "img-2") == 0);
+    assert(command.payload_bytes == 19 && command.payload == NULL);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_STOP && strcmp(command.id, "img-2") == 0);
+    assert(fgetc(input) == EOF);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+
+    /* Invalid grid with well-framed body: drained before BAD_REQUEST. */
+    static const char bad_grid[] = "IMAGE img-3 4 0 1\nSTOP\nSTOP img-3\n";
+    input = bytes_input(bad_grid, sizeof(bad_grid) - 1);
+    assert(coli_serve_read_command(input, &profile, &command) ==
+           COLI_SERVE_READ_BAD_REQUEST);
+    assert(command.kind == COLI_SERVE_COMMAND_IMAGE);
+    assert(strcmp(command.id, "img-3") == 0 && command.payload == NULL);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_STOP && strcmp(command.id, "img-3") == 0);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+
+    /* Truncated over-cap body and unparseable headers lose the frame boundary. */
+    static const char *const bad_frames[] = {
+        "IMAGE img-4 10 1 1\nshort",
+        "IMAGE img-5 10 1 1\n0123456789X",
+        "IMAGE img-6 4 1\nabcd\n",
+        "IMAGE img-7 nope 1 1\nabcd\n",
+    };
+    for (size_t i = 0; i < sizeof(bad_frames) / sizeof(bad_frames[0]); i++) {
+        input = bytes_input(bad_frames[i], strlen(bad_frames[i]));
+        assert(coli_serve_read_command(input, &profile, &command) ==
+               COLI_SERVE_READ_BAD_FRAME);
+        coli_serve_command_dispose(&command);
+        fclose(input);
+    }
+}
+
 int main(void)
 {
     test_submit_and_controls();
@@ -378,6 +441,7 @@ int main(void)
     test_decide_and_decision();
     test_allocation_failures_are_fatal_to_the_caller();
     test_load_fail_kinds_and_line();
+    test_image_framing_and_overcap_drain();
     puts("serve codec tests: ok");
     return 0;
 }

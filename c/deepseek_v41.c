@@ -5830,7 +5830,9 @@ static void model_reset(Model *m) { model_reset_rows(m, -1); }
 
 static const ColiServeWireProfile v41_wire = {
     .max_header_bytes = 511,
-    .max_payload_bytes = 1u << 24,
+    /* An IMAGE frame carries f32 ViT patches: max_image_tokens=1024 makes up to
+     * ~9189 patches (21.6 MB). 64 MiB matches the sibling vision engines. */
+    .max_payload_bytes = 1u << 26,
     .max_tokens = 1 << 20,
     .require_exact_lf = 1,
     .require_finite_sampling = 1,
@@ -6655,6 +6657,69 @@ static int v41_mux_pick(Model *m, Tok *tokenizer, V41MuxReq *r, const int *eos_i
     *tk_out = token; return 1;
 }
 
+typedef struct {
+    float *pixels;
+    int h, w;
+    char failed_id[COLI_SERVE_ID_CAP];
+} V41PendingImage;
+
+static void v41_pending_image_fail(V41PendingImage *p, FILE *out,
+                                   const char *id, const char *message) {
+    coli_serve_write_error(out, id, message);
+    free(p->pixels);
+    p->pixels = NULL;
+    p->h = p->w = 0;
+    size_t len = id ? strlen(id) : 0;
+    if (len >= sizeof p->failed_id) len = sizeof p->failed_id - 1;
+    if (len) memcpy(p->failed_id, id, len);
+    p->failed_id[len] = 0;
+}
+
+/* Report a refused SUBMIT or IMAGE frame and remember a failed IMAGE id so the
+ * paired SUBMIT already buffered behind it on stdin does not run imageless. */
+static void v41_serve_bad_request(FILE *out, const ColiServeCommand *cmd,
+                                  V41PendingImage *img) {
+    if (cmd->kind == COLI_SERVE_COMMAND_SUBMIT)
+        coli_serve_write_error(out, cmd->id, "bad submit header");
+    else if (cmd->kind == COLI_SERVE_COMMAND_IMAGE)
+        v41_pending_image_fail(img, out, cmd->id,
+            cmd->payload_bytes > v41_wire.max_payload_bytes
+                ? "IMAGE payload too large" : "bad image header");
+}
+
+static void v41_serve_take_image(const Model *m, FILE *out,
+                                 ColiServeCommand *cmd, V41PendingImage *img) {
+    const Cfg *c = &m->c;
+    if (!m->vision) {
+        v41_pending_image_fail(img, out, cmd->id, "this container has no vision tower");
+        return;
+    }
+    int patch_in = 3 * c->vision_patch * c->vision_patch;
+    if (cmd->grid_h < 1 || cmd->grid_w < 1 || patch_in < 1) {
+        v41_pending_image_fail(img, out, cmd->id, "IMAGE payload does not match its grid");
+        return;
+    }
+    uint64_t patches = (uint64_t)cmd->grid_h * (uint64_t)cmd->grid_w;
+    uint64_t patch_bytes = (uint64_t)patch_in * sizeof(float);
+    if (patches > UINT64_MAX / patch_bytes || cmd->payload_bytes != patches * patch_bytes) {
+        v41_pending_image_fail(img, out, cmd->id, "IMAGE payload does not match its grid");
+        return;
+    }
+    if (img->pixels) fprintf(stderr, "[v41] a second IMAGE replaced the first\n");
+    free(img->pixels);
+    img->pixels = (float *)coli_serve_command_take_payload(cmd);
+    img->h = cmd->grid_h;
+    img->w = cmd->grid_w;
+    img->failed_id[0] = 0;
+}
+
+static int v41_serve_skip_failed_image_submit(V41PendingImage *img,
+                                              const ColiServeCommand *cmd) {
+    int skip = img->failed_id[0] && !strcmp(img->failed_id, cmd->id);
+    img->failed_id[0] = 0;
+    return skip;
+}
+
 static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
     Cfg *c = &m->c;
     int n = g_v41_mux_slots, V = c->vocab, input_eof = 0;
@@ -6667,8 +6732,8 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
     float *lo = xmalloc((size_t)n * V * sizeof(float), "step logits");
     int *ids = xmalloc(((size_t)c->max_positions + 1) * sizeof(int), "prompt ids");
     for (int i = 0; i < n; i++) rq[i].logits = xmalloc((size_t)V * sizeof(float), "logits");
-    float *pending_image = NULL;
-    int pending_h = 0, pending_w = 0;
+    V41PendingImage img;
+    memset(&img, 0, sizeof img);
     unsigned long long steps = 0, nrows = 0;
     fprintf(stderr, "[v41] serving %d conversations at once (KV_SLOTS)\n", n);
     for (;;) {
@@ -6680,20 +6745,10 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
             if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) input_eof = 1;
             else if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); input_eof = 1; }
             else if (result == COLI_SERVE_READ_BAD_REQUEST) {
-                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+                v41_serve_bad_request(stdout, &command, &img);
                 coli_serve_command_dispose(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
-                int patch_in = 3 * c->vision_patch * c->vision_patch;
-                uint64_t expected = (uint64_t)command.grid_h * command.grid_w * patch_in * sizeof(float);
-                if (!m->vision) coli_serve_write_error(stdout, command.id, "this container has no vision tower");
-                else if (command.grid_h < 1 || command.grid_w < 1 || command.payload_bytes != expected)
-                    coli_serve_write_error(stdout, command.id, "IMAGE payload does not match its grid");
-                else {
-                    if (pending_image) fprintf(stderr, "[v41] a second IMAGE replaced the first\n");
-                    free(pending_image);
-                    pending_image = (float *)coli_serve_command_take_payload(&command);
-                    pending_h = command.grid_h; pending_w = command.grid_w;
-                }
+                v41_serve_take_image(m, stdout, &command, &img);
                 coli_serve_command_dispose(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_CANCEL || command.kind == COLI_SERVE_COMMAND_STOP) {
                 int found = 0;
@@ -6705,6 +6760,8 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
                 coli_serve_command_dispose(&command);
             } else if (command.kind != COLI_SERVE_COMMAND_SUBMIT) {
                 coli_serve_command_dispose(&command);
+            } else if (v41_serve_skip_failed_image_submit(&img, &command)) {
+                coli_serve_command_dispose(&command);
             } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
                 coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
                 coli_serve_command_dispose(&command);
@@ -6715,7 +6772,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
                 snprintf(t->id, sizeof t->id, "%s", command.id);
                 t->temperature = command.temperature; t->top_p = command.top_p; t->logprobs = command.logprobs;
                 v41_mux_bind(m, command.slot);
-                if (v41_serve_start(m, tokenizer, &command, ids, t->logits, &pending_image, &pending_h, &pending_w, &t->rq, 0)) {
+                if (v41_serve_start(m, tokenizer, &command, ids, t->logits, &img.pixels, &img.h, &img.w, &t->rq, 0)) {
                     t->active = 1; t->limited = 1;
                     coli_serve_command_dispose(&command);
                 }
@@ -6749,7 +6806,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
 #endif
     v41_mux_bind(m, 0);
     for (int i = 0; i < n; i++) free(rq[i].logits);
-    free(rq); free(slots); free(tok); free(lo); free(ids); free(pending_image);
+    free(rq); free(slots); free(tok); free(lo); free(ids); free(img.pixels);
 }
 
 static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
@@ -6767,8 +6824,8 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
     /* tok_encode stops at its output capacity: one extra id distinguishes
      * a full, valid read-only prompt from a silently truncated one. */
     int *ids = xmalloc(((size_t)c->max_positions + 1) * sizeof(int), "prompt ids");
-    float *pending_image = NULL;
-    int pending_h = 0, pending_w = 0;
+    V41PendingImage img;
+    memset(&img, 0, sizeof img);
 
     for (;;) {
         ColiServeCommand command;
@@ -6780,8 +6837,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         if (result == COLI_SERVE_READ_NOMEM) {
             coli_serve_write_error(stdout, command.id, "out of memory"); break; }
         if (result == COLI_SERVE_READ_BAD_REQUEST) {
-            if (command.kind == COLI_SERVE_COMMAND_SUBMIT)
-                coli_serve_write_error(stdout, command.id, "bad submit header");
+            v41_serve_bad_request(stdout, &command, &img);
             coli_serve_command_dispose(&command);
             continue;
         }
@@ -6789,22 +6845,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             /* One image waits for the SUBMIT that names it. A second one before that
              * SUBMIT replaces the first and says so: answering about the wrong photo
              * is worse than refusing. */
-            if (!m->vision) {
-                coli_serve_write_error(stdout, command.id, "this container has no vision tower");
-                coli_serve_command_dispose(&command);
-                continue;
-            }
-            int patch_in = 3 * c->vision_patch * c->vision_patch;
-            uint64_t expected = (uint64_t)command.grid_h * command.grid_w * patch_in * sizeof(float);
-            if (command.grid_h < 1 || command.grid_w < 1 || command.payload_bytes != expected) {
-                coli_serve_write_error(stdout, command.id, "IMAGE payload does not match its grid");
-                coli_serve_command_dispose(&command);
-                continue;
-            }
-            if (pending_image) fprintf(stderr, "[v41] a second IMAGE replaced the first\n");
-            free(pending_image);
-            pending_image = (float *)coli_serve_command_take_payload(&command);
-            pending_h = command.grid_h; pending_w = command.grid_w;
+            v41_serve_take_image(m, stdout, &command, &img);
             coli_serve_command_dispose(&command);
             continue;
         }
@@ -6815,8 +6856,12 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             coli_serve_command_dispose(&command);
             continue;
         }
+        if (v41_serve_skip_failed_image_submit(&img, &command)) {
+            coli_serve_command_dispose(&command);
+            continue;
+        }
         V41Req rq;
-        if (!v41_serve_start(m, tokenizer, &command, ids, logits, &pending_image, &pending_h, &pending_w, &rq, 1)) continue;
+        if (!v41_serve_start(m, tokenizer, &command, ids, logits, &img.pixels, &img.h, &img.w, &rq, 1)) continue;
         double turn_started = rq.turn_started;
         double disk0 = rq.disk0, expert0 = rq.expert0, attn0 = rq.attn0, engram0 = rq.engram0;
         uint64_t forwards0 = rq.forwards0, hits0 = rq.hits0, miss0 = rq.miss0;
@@ -7009,7 +7054,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         coli_serve_command_dispose(&command);
     }
     coli_ps_report(&g_v41_ps);
-    free(ids); free(logits);
+    free(ids); free(logits); free(img.pixels);
 }
 
 /* ----------------------------------------------------------------- main ---- */

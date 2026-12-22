@@ -190,6 +190,21 @@ static inline ColiServeReadResult coli_serve_read_submit_body(
     return COLI_SERVE_READ_OK;
 }
 
+/* Consume a payload of known length and its trailing newline without allocating,
+ * so a refused frame does not leave its body in the stream to be parsed as
+ * subsequent commands. Returns 1 if the full body and terminator were read. */
+static inline int coli_serve_skip_payload(FILE *input, uint64_t bytes)
+{
+    unsigned char sink[4096];
+    while (bytes) {
+        size_t chunk = bytes < sizeof(sink) ? (size_t)bytes : sizeof(sink);
+        if (fread(sink, 1, chunk, input) != chunk) return 0;
+        bytes -= chunk;
+    }
+    int terminator = fgetc(input);
+    return terminator == '\n' || (terminator == '\r' && fgetc(input) == '\n');
+}
+
 static inline ColiServeReadResult coli_serve_read_command_alloc(
     FILE *input, const ColiServeWireProfile *profile, ColiServeCommand *command,
     void *(*allocate)(size_t))
@@ -271,13 +286,20 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         if (nfields != 5 ||
             !coli_serve_parse_u64(fields[2], &command->payload_bytes) ||
             !coli_serve_parse_i32(fields[3], &command->grid_h) ||
-            !coli_serve_parse_i32(fields[4], &command->grid_w) ||
-            command->payload_bytes > profile->max_payload_bytes ||
-            command->grid_h < 1 || command->grid_w < 1) {
+            !coli_serve_parse_i32(fields[4], &command->grid_w)) {
             free(line);
-            return COLI_SERVE_READ_BAD_REQUEST;
+            return COLI_SERVE_READ_BAD_FRAME;
         }
         free(line);
+        if (command->payload_bytes > profile->max_payload_bytes ||
+            command->grid_h < 1 || command->grid_w < 1) {
+            if (!coli_serve_skip_payload(input, command->payload_bytes)) {
+                coli_serve_command_dispose(command);
+                return COLI_SERVE_READ_BAD_FRAME;
+            }
+            return COLI_SERVE_READ_BAD_REQUEST;
+        }
+        if (command->payload_bytes > SIZE_MAX - 1) return COLI_SERVE_READ_NOMEM;
         command->payload = (unsigned char *)allocate((size_t)command->payload_bytes + 1);
         if (!command->payload) return COLI_SERVE_READ_NOMEM;
         if (command->payload_bytes &&
